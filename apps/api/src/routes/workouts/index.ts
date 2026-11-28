@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { prisma } from '../../lib/prisma.js'
 import { authMiddleware } from '../../middleware/auth.js'
 import { getProgramAccess } from '../../lib/program-access.js'
+import { copyWorkoutExercises } from '../../lib/workout-copy.js'
 
 const AddExerciseBody = z.object({
   exerciseId: z.string(),
@@ -84,7 +85,10 @@ export async function workoutRoutes(fastify: FastifyInstance): Promise<void> {
     if (!existing.program || existing.program.createdById !== request.authUser.id) return reply.status(403).send({ error: { code: 'FORBIDDEN' } })
 
     await prisma.$transaction(async (tx) => {
-      await tx.setLog.deleteMany({ where: { trainingExercise: { workoutId: id } } })
+      // Never delete SetLogs here: they are the athlete's training history (PRs,
+      // analytics, posts). SetLog.trainingExerciseId and TrainingLog.workoutId are
+      // ON DELETE SET NULL, and logs keep workoutName, so history survives.
+      // PlannedSets cascade with their TrainingExercise.
       await tx.trainingExercise.deleteMany({ where: { workoutId: id } })
       await tx.workout.delete({ where: { id } })
     })
@@ -95,7 +99,7 @@ export async function workoutRoutes(fastify: FastifyInstance): Promise<void> {
   fastify.post('/:id/duplicate', { preHandler: authMiddleware }, async (request, reply) => {
     const { id } = request.params as { id: string }
 
-    const original = await prisma.workout.findUnique({ where: { id }, include: { program: true, exercises: true } })
+    const original = await prisma.workout.findUnique({ where: { id }, include: { program: true, _count: { select: { exercises: true } } } })
     if (!original) return reply.status(404).send({ error: { code: 'NOT_FOUND' } })
     if (!original.program || original.program.createdById !== request.authUser.id) return reply.status(403).send({ error: { code: 'FORBIDDEN' } })
 
@@ -105,15 +109,12 @@ export async function workoutRoutes(fastify: FastifyInstance): Promise<void> {
       const w = await tx.workout.create({
         data: { programId: original.programId, name: `${original.name} (cópia)`, notes: original.notes, order: (agg._max.order ?? 0) + 1 },
       })
-      for (const ex of original.exercises) {
-        await tx.trainingExercise.create({
-          data: { workoutId: w.id, exerciseId: ex.exerciseId, order: ex.order, targetSets: ex.targetSets, targetReps: ex.targetReps, targetRIR: ex.targetRIR, targetRPE: ex.targetRPE, restSeconds: ex.restSeconds, notes: ex.notes },
-        })
-      }
+      // Full copy: planned sets, techniques and supersets — not just exercise rows.
+      await copyWorkoutExercises(tx, original.id, w.id)
       return w
-    })
+    }, { timeout: 15000 })
 
-    return reply.status(201).send({ data: { workout: { ...newWorkout, exercisesCount: original.exercises.length } } })
+    return reply.status(201).send({ data: { workout: { ...newWorkout, exercisesCount: original._count.exercises } } })
   })
 
   // GET /api/v1/workouts/:id

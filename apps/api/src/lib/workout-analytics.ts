@@ -1,4 +1,5 @@
 import type { WorkoutAnalytics, WorkoutAnalyticsQuery } from '@ironsynk/shared'
+import { setVolume } from '@ironsynk/shared'
 import { estimate1RM } from './personal-records.js'
 
 export interface AnalyticsLog {
@@ -16,37 +17,9 @@ const round = (value: number) => Math.round(value * 10) / 10
 const week = (day: number) => Math.floor((day + 3) / 7)
 const weekLabel = (index: number) => new Date((index * 7 - 3) * DAY).toISOString().slice(0, 10)
 
-type AnalyticsSet = AnalyticsLog['executionExercises'][number]['setLogs'][number]
-function record(value: unknown): Record<string, unknown> | null {
-  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null
-}
-const validWeight = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value) && value >= 0
-
-/** Variable-load techniques cannot use max load × total reps. An incomplete
- * block log is explicitly excluded from volume, while its recorded reps remain. */
-export function setVolume(set: AnalyticsSet): number | null {
-  if (set.technique !== 'DROP_SET' && set.technique !== 'MUSCLE_ROUND') {
-    return validWeight(set.weightKg) ? set.weightKg * (set.repsCompleted ?? 0) : null
-  }
-  const config = record(set.techniqueConfig)
-  if (!config) return null
-  const blocks = set.technique === 'DROP_SET' ? config['execDrops'] : config['execBlocks']
-  if (!Array.isArray(blocks) || blocks.length === 0) return null
-  let volume = 0
-  let repsTotal = 0
-  for (const [index, raw] of blocks.entries()) {
-    const block = record(raw)
-    if (!block) return null
-    const reps = block['reps']
-    const failedAt = config['failedAtBlock']
-    const weight = set.technique === 'DROP_SET' ? block['weightKg']
-      : typeof failedAt === 'number' && failedAt >= 0 && index > failedAt ? config['dropWeightKg'] : config['mainWeightKg']
-    if (typeof reps !== 'number' || !Number.isInteger(reps) || reps <= 0 || !validWeight(weight)) return null
-    volume += reps * weight
-    repsTotal += reps
-  }
-  return repsTotal === set.repsCompleted ? volume : null
-}
+// Volume rules live in @ironsynk/shared so session totals, analytics and the
+// mobile live view always agree. Re-exported for existing callers/tests.
+export { setVolume }
 
 /** Monday calendar weeks in the requested IANA timezone. Checked working sets
  * contribute sets/reps even without external load. Estimates use straight sets

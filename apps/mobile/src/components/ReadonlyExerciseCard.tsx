@@ -82,15 +82,25 @@ function ReadonlySetRow({ set, index }: { set: PlannedSetRecord; index: number }
   const myoRepsPerBlock   = isMYO ? Number(c?.['repsPerBlock'] ?? 2) : 0
   const myoRestBetween    = isMYO ? Number(c?.['restBetweenSeconds'] ?? 20) : 0
 
+  // Planned targets. The view used to hardcode "—" everywhere, so an athlete
+  // (or a trainee following a prescribed program) never saw the prescription.
+  const targetReps = set.targetReps?.trim() ? set.targetReps.trim() : '—'
+  const targetWeight = set.targetWeight != null ? String(set.targetWeight) : '—'
+  const blockReps = Array.isArray(c?.['blockReps']) ? (c!['blockReps'] as unknown[]) : null
+  const plannedBlockReps = (i: number) => {
+    const v = blockReps?.[i]
+    return v != null && String(v).trim() !== '' ? String(v) : '—'
+  }
+
   return (
     <View style={[rv.wrap, hasLeftBorder && { borderLeftWidth: 2, borderLeftColor: ts.borderColor }]}>
       {/* Main row */}
       <View style={rv.main}>
         <SetBadge setType={set.setType} technique={set.technique} index={index} />
-        {!hideReps && <Text style={rv.dash}>—</Text>}
+        {!hideReps && <Text style={rv.dash}>{targetReps}</Text>}
         {!hideReps && <FieldUnit unit="reps" style={rv.repsText} />}
         {!hideReps && !hideWeight && <Text style={rv.timesText}>×</Text>}
-        {!hideWeight && <Text style={rv.dash}>—</Text>}
+        {!hideWeight && <Text style={rv.dash}>{targetWeight}</Text>}
         {!hideWeight && <Text style={rv.kgText}>kg</Text>}
         {hideReps && hideWeight && <View style={{ flex: 1 }} />}
       </View>
@@ -121,7 +131,7 @@ function ReadonlySetRow({ set, index }: { set: PlannedSetRecord; index: number }
               <View style={rv.subRow}>
                 <Text style={rv.subLabel}>{i === 0 ? 'Série Principal' : `Falha ${i}`}</Text>
                 <View style={rv.subValue}>
-                  <Text style={rv.subDash}>—</Text>
+                  <Text style={rv.subDash}>{plannedBlockReps(i)}</Text>
                   <FieldUnit unit="reps" style={rv.subUnit} />
                 </View>
               </View>
@@ -145,7 +155,7 @@ function ReadonlySetRow({ set, index }: { set: PlannedSetRecord; index: number }
               <View style={rv.subRow}>
                 <Text style={rv.subLabel}>Bloco {i + 1}</Text>
                 <View style={rv.subValue}>
-                  <Text style={rv.subDash}>—</Text>
+                  <Text style={rv.subDash}>{plannedBlockReps(i)}</Text>
                   <FieldUnit unit="reps" style={rv.subUnit} />
                 </View>
               </View>
@@ -175,7 +185,7 @@ function ReadonlySetRow({ set, index }: { set: PlannedSetRecord; index: number }
               <View style={rv.subRow}>
                 <Text style={rv.subLabel}>Bloco {i + 1}</Text>
                 <View style={rv.subValue}>
-                  <Text style={rv.subDash}>—</Text>
+                  <Text style={rv.subDash}>{plannedBlockReps(i)}</Text>
                   <FieldUnit unit="reps" style={rv.subUnit} />
                 </View>
               </View>
@@ -234,7 +244,7 @@ function ReadonlySetRow({ set, index }: { set: PlannedSetRecord; index: number }
                     <FieldUnit unit="kg" style={rv.subUnit} />
                   </View>
                   <View style={rv.subValue}>
-                    <Text style={rv.subDash}>—</Text>
+                    <Text style={rv.subDash}>{plannedBlockReps(i)}</Text>
                     <FieldUnit unit="reps" style={rv.subUnit} />
                   </View>
                 </View>

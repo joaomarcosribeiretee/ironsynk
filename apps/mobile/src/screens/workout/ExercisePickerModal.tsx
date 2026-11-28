@@ -10,6 +10,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { useInfiniteQuery } from '@tanstack/react-query'
 import { api } from '../../lib/api'
 import type { ExerciseRecord } from '../../lib/api'
+import { showToast } from '../../components/Toast'
 
 const EQUIP_PT: Record<string, string> = {
   barbell: 'Barra',
@@ -118,6 +119,10 @@ export function ExercisePickerModal({
   const [musclePickerOpen, setMusclePickerOpen] = useState(false)
   const [equipPickerOpen, setEquipPickerOpen] = useState(false)
   const debounceTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Selected exercise records, kept across searches/filters. Resolving the
+  // selection from the visible list silently dropped picks made under a
+  // previous search term.
+  const selectedRecords = useRef<Map<string, ExerciseRecord>>(new Map())
 
   useEffect(() => {
     if (debounceTimer.current) clearTimeout(debounceTimer.current)
@@ -132,6 +137,7 @@ export function ExercisePickerModal({
       setSelectedMuscle('')
       setSelectedEquipment('')
       setSelectedIds(new Set())
+      selectedRecords.current = new Map()
       setIsSubmitting(false)
     }
   }, [visible])
@@ -157,6 +163,8 @@ export function ExercisePickerModal({
   const exercises = data?.pages.flatMap(p => p.data.exercises) ?? []
 
   function toggleSelect(ex: ExerciseRecord) {
+    if (selectedRecords.current.has(ex.id)) selectedRecords.current.delete(ex.id)
+    else selectedRecords.current.set(ex.id, ex)
     setSelectedIds(prev => {
       const next = new Set(prev)
       if (next.has(ex.id)) next.delete(ex.id)
@@ -167,21 +175,30 @@ export function ExercisePickerModal({
 
   async function handleAddSelected() {
     if (isSubmitting || selectedIds.size === 0) return
+    // Selection order = tap order (Map keeps insertion order).
+    const selected = [...selectedIds]
+      .map(id => selectedRecords.current.get(id))
+      .filter((e): e is ExerciseRecord => !!e)
     if (onSelect) {
-      const selected = exercises.filter(e => selectedIds.has(e.id))
       selected.forEach(ex => onSelect(ex))
       onClose()
       return
     }
     if (!workoutId || !onAdded) return
     setIsSubmitting(true)
+    let added = 0
     try {
-      await Promise.all(
-        [...selectedIds].map(id => api.workouts.addExercise(workoutId, { exerciseId: id }))
-      )
+      // Sequential on purpose: the API assigns order = max + 1, so parallel
+      // requests produced duplicate positions in the workout.
+      for (const ex of selected) {
+        await api.workouts.addExercise(workoutId, { exerciseId: ex.id })
+        added++
+      }
       onAdded()
-    } catch {}
-    finally {
+    } catch {
+      showToast(added > 0 ? `Só ${added} de ${selected.length} exercícios foram adicionados` : 'Erro ao adicionar exercícios', 'error')
+      if (added > 0) onAdded()
+    } finally {
       setIsSubmitting(false)
     }
   }
@@ -193,7 +210,9 @@ export function ExercisePickerModal({
     try {
       await api.trainingExercises.replace(replaceTargetId, { newExerciseId: ex.id })
       onReplaced?.()
-    } catch {}
+    } catch {
+      showToast('Erro ao substituir exercício', 'error')
+    }
     finally {
       setIsSubmitting(false)
     }

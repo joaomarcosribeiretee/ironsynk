@@ -1,5 +1,6 @@
 import { z } from 'zod'
 export * from './workout-analytics.js'
+export * from './set-volume.js'
 
 // ─────────────────────────────────────────────
 // ENUMS
