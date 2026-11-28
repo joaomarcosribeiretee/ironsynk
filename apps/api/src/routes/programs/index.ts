@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { prisma } from '../../lib/prisma.js'
 import { authMiddleware } from '../../middleware/auth.js'
 import { getProgramAccess, getAssignedProgramIds } from '../../lib/program-access.js'
+import { copyWorkoutExercises } from '../../lib/workout-copy.js'
 
 const VALID_GOALS = ['HYPERTROPHY', 'STRENGTH', 'FAT_LOSS', 'ENDURANCE', 'HEALTH', 'PERFORMANCE'] as const
 
@@ -84,7 +85,7 @@ export async function programRoutes(fastify: FastifyInstance): Promise<void> {
 
     await prisma.$transaction(async (tx) => {
       const workoutIds = (await tx.workout.findMany({ where: { programId: id }, select: { id: true } })).map(w => w.id)
-      await tx.setLog.deleteMany({ where: { trainingExercise: { workoutId: { in: workoutIds } } } })
+      // SetLogs are training history — never deleted with the plan (FK SET NULL).
       await tx.trainingExercise.deleteMany({ where: { workoutId: { in: workoutIds } } })
       await tx.prescribedProgram.deleteMany({ where: { programId: id } })
       await tx.workout.deleteMany({ where: { programId: id } })
@@ -99,7 +100,7 @@ export async function programRoutes(fastify: FastifyInstance): Promise<void> {
 
     const original = await prisma.program.findUnique({
       where: { id },
-      include: { workouts: { include: { exercises: true } } },
+      include: { workouts: true },
     })
     if (!original) return reply.status(404).send({ error: { code: 'NOT_FOUND' } })
     if (original.createdById !== request.authUser.id) return reply.status(403).send({ error: { code: 'FORBIDDEN' } })
@@ -112,14 +113,10 @@ export async function programRoutes(fastify: FastifyInstance): Promise<void> {
         const nw = await tx.workout.create({
           data: { programId: prog.id, name: w.name, order: w.order, notes: w.notes },
         })
-        for (const ex of w.exercises) {
-          await tx.trainingExercise.create({
-            data: { workoutId: nw.id, exerciseId: ex.exerciseId, order: ex.order, targetSets: ex.targetSets, targetReps: ex.targetReps, targetRIR: ex.targetRIR, targetRPE: ex.targetRPE, restSeconds: ex.restSeconds, notes: ex.notes },
-          })
-        }
+        await copyWorkoutExercises(tx, w.id, nw.id)
       }
       return prog
-    })
+    }, { timeout: 30000 })
 
     return reply.status(201).send({ data: { program: { ...newProg, goals: newProg.goals, workoutsCount: original.workouts.length } } })
   })

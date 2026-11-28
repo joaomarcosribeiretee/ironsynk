@@ -27,6 +27,7 @@ async function ownerCheck(teId: string, userId: string) {
       id: true,
       workoutId: true,
       order: true,
+      supersetGroupId: true,
       workout: {
         select: {
           program: { select: { createdById: true } },
@@ -61,7 +62,7 @@ const SupersetBody = z.object({
 
 const AddSetBody = z.object({
   setType: z.enum(['WORKING', 'WARMUP', 'FEEDER']).optional(),
-  technique: z.enum(['NONE', 'REST_PAUSE', 'MUSCLE_ROUND', 'CLUSTER_SET', 'BACK_OFF', 'DROP_SET']).optional(),
+  technique: z.enum(['NONE', 'REST_PAUSE', 'MUSCLE_ROUND', 'CLUSTER_SET', 'BACK_OFF', 'DROP_SET', 'MYOREP']).optional(),
   techniqueConfig: z.record(z.string(), z.unknown()).nullable().optional(),
   targetReps: z.string().max(10).nullable().optional(),
   targetWeight: z.number().min(0).max(1000).nullable().optional(),
@@ -112,9 +113,23 @@ export async function trainingExerciseRoutes(fastify: FastifyInstance): Promise<
     const workoutId = te!.workoutId
     const removedOrder = te!.order
 
+    const groupId = te!.supersetGroupId
+
     await prisma.$transaction(async (tx) => {
-      await tx.setLog.deleteMany({ where: { trainingExerciseId: id } })
+      // SetLogs are history: SetLog.trainingExerciseId is ON DELETE SET NULL, so
+      // removing an exercise from the plan never erases past sessions.
       await tx.trainingExercise.delete({ where: { id } })
+
+      // A superset with a single member left is not a superset anymore.
+      if (groupId) {
+        const left = await tx.trainingExercise.count({ where: { supersetGroupId: groupId } })
+        if (left < 2) {
+          await tx.trainingExercise.updateMany({
+            where: { supersetGroupId: groupId },
+            data: { supersetGroupId: null, technique: 'NONE' },
+          })
+        }
+      }
 
       const remaining = await tx.trainingExercise.findMany({
         where: { workoutId, order: { gt: removedOrder } },
@@ -175,6 +190,18 @@ export async function trainingExerciseRoutes(fastify: FastifyInstance): Promise<
       where: { id: { in: body.exerciseIds } },
       data: { supersetGroupId: groupId, technique: body.type },
     })
+
+    // Exercises pulled out of a previous superset can leave it with one member.
+    const previousGroups = [...new Set(exercises.map(e => e.supersetGroupId).filter((g): g is string => !!g))]
+    for (const prevGroup of previousGroups) {
+      const left = await prisma.trainingExercise.count({ where: { supersetGroupId: prevGroup } })
+      if (left < 2) {
+        await prisma.trainingExercise.updateMany({
+          where: { supersetGroupId: prevGroup },
+          data: { supersetGroupId: null, technique: 'NONE' },
+        })
+      }
+    }
 
     // Reorder so the selected exercises are consecutive, preserving their relative order
     const sortedByOrder = [...exercises].sort((a, b) => a.order - b.order)

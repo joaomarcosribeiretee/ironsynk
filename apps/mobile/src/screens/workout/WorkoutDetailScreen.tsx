@@ -509,13 +509,37 @@ export function WorkoutDetailScreen() {
   const [techniquePicker, setTechniquePicker] = useState<{ visible: boolean; teId: string | null; setId: string | null }>({ visible: false, teId: null, setId: null })
   const [supersetPicker, setSupersetPicker] = useState<{ visible: boolean; type: 'BISET' | 'SUPERSET'; sourceTeId: string | null }>({ visible: false, type: 'BISET', sourceTeId: null })
   const [addingSet, setAddingSet] = useState<Record<string, boolean>>({})
+  const [saving, setSaving] = useState(false)
 
-  const saveTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
   const pendingTEChanges = useRef<Record<string, Partial<{ notes: string | null; restSeconds: number | null }>>>({})
-  const nameTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  const notesTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const nameInitialized = useRef(false)
   const setTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({})
+  // Debounced writes that have not hit the API yet, keyed like setTimers. "Salvar"
+  // flushes them; previously it cleared the timers and silently dropped any
+  // reps/weight/block/notes edit typed in the last ~800ms.
+  const pendingSaves = useRef<Record<string, () => Promise<unknown>>>({})
+
+  function debounceSave(key: string, delay: number, save: () => Promise<unknown>) {
+    if (setTimers.current[key]) clearTimeout(setTimers.current[key])
+    pendingSaves.current[key] = save
+    setTimers.current[key] = setTimeout(() => {
+      delete setTimers.current[key]
+      const fn = pendingSaves.current[key]
+      delete pendingSaves.current[key]
+      fn?.().catch(() => showToast('Erro ao salvar alteração'))
+    }, delay)
+  }
+
+  async function flushPendingSaves() {
+    const saves = Object.entries(pendingSaves.current)
+    for (const [key] of saves) {
+      if (setTimers.current[key]) clearTimeout(setTimers.current[key])
+      delete setTimers.current[key]
+    }
+    pendingSaves.current = {}
+    const results = await Promise.allSettled(saves.map(([, fn]) => fn()))
+    return results.every(r => r.status === 'fulfilled')
+  }
 
   const { data, isLoading } = useQuery({
     queryKey: ['workout', workoutId],
@@ -614,12 +638,17 @@ export function WorkoutDetailScreen() {
     }
   }, [workout])
 
+  // Reps and weight edits of one set are merged so a quick reps→weight edit
+  // never lets the second debounce overwrite (drop) the first change.
+  const pendingSetChanges = useRef<Record<string, { targetReps?: string | null; targetWeight?: number | null }>>({})
+
   function scheduleSetSave(setId: string, changes: { targetReps?: string | null; targetWeight?: number | null }) {
-    if (setTimers.current[setId]) clearTimeout(setTimers.current[setId])
-    setTimers.current[setId] = setTimeout(() => {
-      api.plannedSets.update(setId, changes).catch(() => null)
-      delete setTimers.current[setId]
-    }, 800)
+    pendingSetChanges.current[setId] = { ...pendingSetChanges.current[setId], ...changes }
+    debounceSave(setId, 800, () => {
+      const merged = pendingSetChanges.current[setId] ?? changes
+      delete pendingSetChanges.current[setId]
+      return api.plannedSets.update(setId, merged)
+    })
   }
 
   function scheduleBlockDataSave(
@@ -652,12 +681,8 @@ export function WorkoutDetailScreen() {
       default:
         return
     }
-    const key = `${setId}_block`
-    if (setTimers.current[key]) clearTimeout(setTimers.current[key])
-    setTimers.current[key] = setTimeout(() => {
-      api.plannedSets.update(setId, { techniqueConfig: newConfig as TechniqueConfig }).catch(() => null)
-      delete setTimers.current[key]
-    }, 800)
+    debounceSave(`${setId}_block`, 800, () =>
+      api.plannedSets.update(setId, { techniqueConfig: newConfig as TechniqueConfig }))
   }
 
   function handleRepsChange(setId: string, val: string) {
@@ -787,47 +812,56 @@ export function WorkoutDetailScreen() {
 
   function handleNotesChange(teId: string, val: string) {
     setLocalNotes(prev => ({ ...prev, [teId]: val }))
-    if (pendingTEChanges.current[teId]) clearTimeout(saveTimers.current[teId])
     pendingTEChanges.current[teId] = { ...pendingTEChanges.current[teId], notes: val || null }
-    saveTimers.current[teId] = setTimeout(() => {
+    debounceSave(`${teId}_te`, 800, () => {
       const changes = pendingTEChanges.current[teId]
-      if (changes) api.trainingExercises.update(teId, changes as UpdateTrainingExerciseInput).catch(() => null)
       delete pendingTEChanges.current[teId]
-    }, 800)
+      return changes ? api.trainingExercises.update(teId, changes as UpdateTrainingExerciseInput) : Promise.resolve()
+    })
   }
 
   function handleNameChange(val: string) {
     setWorkoutName(val)
-    if (nameTimer.current) clearTimeout(nameTimer.current)
-    if (!val.trim()) return
-    nameTimer.current = setTimeout(() => {
-      api.workouts.update(workoutId, { name: val.trim() }).catch(() => null)
-    }, 800)
+    if (!val.trim()) {
+      // Empty name is never saved — drop any pending rename.
+      if (setTimers.current['workout_name']) clearTimeout(setTimers.current['workout_name'])
+      delete setTimers.current['workout_name']
+      delete pendingSaves.current['workout_name']
+      return
+    }
+    debounceSave('workout_name', 800, () => api.workouts.update(workoutId, { name: val.trim() }))
   }
 
   function handleWorkoutNotesChange(val: string) {
     setWorkoutNotes(val)
-    if (notesTimer.current) clearTimeout(notesTimer.current)
-    notesTimer.current = setTimeout(() => {
-      api.workouts.update(workoutId, { description: val || null }).catch(() => null)
-    }, 1200)
+    debounceSave('workout_notes', 1200, () => api.workouts.update(workoutId, { description: val || null }))
   }
 
   async function handleSave() {
-    if (nameTimer.current) {
-      clearTimeout(nameTimer.current)
-      if (workoutName.trim()) await api.workouts.update(workoutId, { name: workoutName.trim() }).catch(() => null)
-    }
-    if (notesTimer.current) {
-      clearTimeout(notesTimer.current)
-      await api.workouts.update(workoutId, { description: workoutNotes || null }).catch(() => null)
-    }
-    for (const id of Object.keys(setTimers.current)) {
-      clearTimeout(setTimers.current[id])
-      delete setTimers.current[id]
-    }
+    if (saving) return
+    setSaving(true)
+    const ok = await flushPendingSaves()
     await qc.invalidateQueries({ queryKey: ['workout', workoutId] })
+    // Lists show exercise/workout counts — refresh them too.
+    void qc.invalidateQueries({ queryKey: ['workouts'] })
+    void qc.invalidateQueries({ queryKey: ['programs'] })
+    setSaving(false)
+    if (!ok) {
+      showToast('Algumas alterações não foram salvas. Tente novamente.', 'error')
+      return
+    }
     showToast('Treino salvo')
+    navigation.goBack()
+  }
+
+  // Editing autosaves; leaving via back flushes whatever is still debounced and
+  // refreshes the lists (exercise counts) so they never show stale data.
+  function handleBack() {
+    void flushPendingSaves().then(() => {
+      void qc.invalidateQueries({ queryKey: ['workout', workoutId] })
+      void qc.invalidateQueries({ queryKey: ['workouts'] })
+      void qc.invalidateQueries({ queryKey: ['programs'] })
+    })
     navigation.goBack()
   }
 
@@ -852,7 +886,7 @@ export function WorkoutDetailScreen() {
       {/* Header */}
       <View style={s.headerWrap}>
         <View style={s.header}>
-          <TouchableOpacity onPress={() => navigation.goBack()} style={s.backBtn}>
+          <TouchableOpacity onPress={handleBack} style={s.backBtn}>
             <Ionicons name="chevron-back" size={22} color="#F0F0F5" />
           </TouchableOpacity>
           <TextInput
@@ -863,9 +897,9 @@ export function WorkoutDetailScreen() {
             placeholderTextColor="#4A4A5A"
             returnKeyType="done"
           />
-          <TouchableOpacity onPress={handleSave} activeOpacity={0.85}>
+          <TouchableOpacity onPress={handleSave} disabled={saving} activeOpacity={0.85} style={saving && { opacity: 0.6 }}>
             <LinearGradient colors={['#2979FF', '#1565C0']} style={s.savePill} start={{ x: 0, y: 0 }} end={{ x: 1, y: 0 }}>
-              <Text style={s.saveText}>Salvar</Text>
+              <Text style={s.saveText}>{saving ? 'Salvando...' : 'Salvar'}</Text>
             </LinearGradient>
           </TouchableOpacity>
         </View>

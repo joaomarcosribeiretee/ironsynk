@@ -14,9 +14,11 @@ function check(name: string, fn: () => void): void {
 
 const set = (
   setType: string,
-  opts: { isChecked?: boolean; reps?: number; weight?: number } = {},
+  opts: { isChecked?: boolean; reps?: number; weight?: number; technique?: string; techniqueConfig?: unknown } = {},
 ) => ({
   setType,
+  technique: opts.technique ?? 'NONE',
+  techniqueConfig: opts.techniqueConfig,
   isChecked: opts.isChecked ?? true,
   repsCompleted: opts.reps ?? 10,
   weightKg: opts.weight ?? 100,
@@ -53,6 +55,26 @@ check('zero reps or weight do not add volume but count as valid if checked WORKI
   ])
   assert.equal(t.totalValidSets, 2)
   assert.equal(t.totalVolume, 0)
+})
+
+check('DROP_SET sums each drop load instead of max load × total reps', () => {
+  const t = computeSessionTotals([
+    set('WORKING', {
+      technique: 'DROP_SET', reps: 20, weight: 100,
+      techniqueConfig: { execDrops: [{ reps: 8, weightKg: 100 }, { reps: 6, weightKg: 80 }, { reps: 6, weightKg: 60 }] },
+    }),
+  ])
+  // 800 + 480 + 360 — the old max × reps rule reported 2000
+  assert.equal(t.totalVolume, 1640)
+})
+check('MUSCLE_ROUND uses drop weight after the failure block', () => {
+  const t = computeSessionTotals([
+    set('WORKING', {
+      technique: 'MUSCLE_ROUND', reps: 12, weight: 50,
+      techniqueConfig: { mainWeightKg: 50, dropWeightKg: 40, failedAtBlock: 0, execBlocks: [{ reps: 6 }, { reps: 6 }] },
+    }),
+  ])
+  assert.equal(t.totalVolume, 540)
 })
 
 console.log(`\n${passed} checks passed`)

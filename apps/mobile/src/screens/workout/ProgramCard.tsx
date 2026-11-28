@@ -96,7 +96,11 @@ export function ProgramCard({
 
   const duplicateWorkout = useMutation({
     mutationFn: (id: string) => api.workouts.duplicate(id),
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['workouts', program.id] }); showToast('Treino duplicado') },
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['workouts', program.id] })
+      qc.invalidateQueries({ queryKey: ['programs'] }) // workoutsCount on the card
+      showToast('Treino duplicado')
+    },
     onError: () => showToast('Erro ao duplicar treino'),
   })
 
@@ -105,6 +109,9 @@ export function ProgramCard({
       await Promise.all(ordered.map((w, i) => api.workouts.update(w.id, { order: i + 1 })))
     },
     onError: () => showToast('Erro ao reordenar treinos'),
+    // The cache still held the old order, so collapsing/reopening the card
+    // (or a refocus) snapped the list back. Refetch the real order either way.
+    onSettled: () => qc.invalidateQueries({ queryKey: ['workouts', program.id] }),
   })
 
   function showProgramMenu() {

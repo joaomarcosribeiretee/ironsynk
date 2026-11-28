@@ -28,6 +28,8 @@ import { CompletedAccentOverlay, useCompletedFade } from '../../components/SetCo
 import { PRBadge, ProgressOverloadHint } from '../../components/PersonalRecord'
 import { WorkoutInput } from '../../components/WorkoutInput'
 import { validateSimpleSet, validateTechniqueSet } from '../../lib/setValidation'
+import { getFriendlyErrorMessage } from '../../lib/errorMessages'
+import { setVolume, countsTowardVolume } from '@ironsynk/shared/src/set-volume'
 
 const REST_TIMER_TIP_KEY = 'rest_timer_tip_seen_v1'
 
@@ -725,8 +727,14 @@ export function WorkoutExecutionScreen() {
   const [restPickerVisible, setRestPickerVisible] = useState(false)
   const [restTimerTipVisible, setRestTimerTipVisible] = useState(false)
   const [customRestInput, setCustomRestInput] = useState('')
+  // Guards against double-tapping Finalizar / Cancelar while the request runs —
+  // a second finish used to recompute the session and push a second post screen.
+  const [finishing, setFinishing] = useState(false)
   const barRestRef = useRef<ReturnType<typeof setInterval> | null>(null)
   const tipSeenRef = useRef(false)
+  // Serialises exercise additions: picking several exercises at once fired
+  // parallel requests that raced on the server-side order (duplicate positions).
+  const addQueueRef = useRef<Promise<void>>(Promise.resolve())
 
   const session = store.session
   const sessionId = store.sessionId
@@ -880,6 +888,16 @@ export function WorkoutExecutionScreen() {
     }
   }
 
+  // Optimistic removals that fail must not leave the screen showing a state the
+  // server never accepted — reload the authoritative session instead.
+  async function resyncSession() {
+    if (!sessionId) return
+    try {
+      const res = await api.sessions.get(sessionId)
+      store.setSession(res.data.session)
+    } catch {}
+  }
+
   async function handleAddSet(execExId: string) {
     if (!sessionId) return
     try {
@@ -897,17 +915,20 @@ export function WorkoutExecutionScreen() {
       await api.sessions.removeSet(sessionId, setId)
     } catch {
       showToast('Erro ao remover série')
+      void resyncSession()
     }
   }
 
-  async function handleAddExercise(exerciseId: string) {
+  function handleAddExercise(exerciseId: string) {
     if (!sessionId) return
-    try {
-      const res = await api.sessions.addExercise(sessionId, { exerciseId, setCount: 0 })
-      store.addExercise(res.data.exercise)
-    } catch {
-      showToast('Erro ao adicionar exercício')
-    }
+    addQueueRef.current = addQueueRef.current.then(async () => {
+      try {
+        const res = await api.sessions.addExercise(sessionId, { exerciseId, setCount: 0 })
+        store.addExercise(res.data.exercise)
+      } catch {
+        showToast('Erro ao adicionar exercício')
+      }
+    })
   }
 
   async function handleRemoveExercise(execExId: string) {
@@ -917,6 +938,7 @@ export function WorkoutExecutionScreen() {
       await api.sessions.removeExercise(sessionId, execExId)
     } catch {
       showToast('Erro ao remover exercício')
+      void resyncSession()
     }
   }
 
@@ -930,19 +952,35 @@ export function WorkoutExecutionScreen() {
 
   async function handleCancel() {
     if (!sessionId) { store.clearSession(); navigation.goBack(); return }
+    if (finishing) return
+    setFinishing(true)
     try {
       await api.sessions.cancel(sessionId)
-    } catch {}
+    } catch (err) {
+      // Leaving anyway used to orphan an unfinished session on the server.
+      setFinishing(false)
+      setCancelModal(false)
+      showToast(getFriendlyErrorMessage(err, 'Erro ao cancelar treino'), 'error')
+      return
+    }
     store.clearSession()
     navigation.goBack()
   }
 
   async function handleFinish(applyChanges: boolean) {
-    if (!sessionId) return
+    if (!sessionId || finishing) return
     setFinishModal(false)
+    setCancelModal(false)
+    setFinishing(true)
     try {
       const res = await api.sessions.finish(sessionId, applyChanges)
       void queryClient.invalidateQueries({ queryKey: ['profile-stats'] })
+      if (applyChanges && workoutId) {
+        // The plan was rewritten from this session — refresh editor/list caches.
+        void queryClient.invalidateQueries({ queryKey: ['workout', workoutId] })
+        void queryClient.invalidateQueries({ queryKey: ['workouts'] })
+        void queryClient.invalidateQueries({ queryKey: ['programs'] })
+      }
       store.stopTimer()
       const finishedSession = res.data.session
       store.clearSession()
@@ -956,11 +994,17 @@ export function WorkoutExecutionScreen() {
         exercises: finishedSession.exercises,
       })
     } catch {
+      setFinishing(false)
       showToast('Erro ao finalizar treino')
     }
   }
 
+  // A session reopened from the post screen is already finished: it is workout
+  // history. Closing it must never delete it — it just re-finishes with edits.
+  const isEditingFinished = !!session?.finishedAt
+
   function onFinalizarPress() {
+    if (finishing) return
     if (session?.hasChanges && session?.workoutId) {
       setFinishModal(true)
     } else {
@@ -989,8 +1033,8 @@ export function WorkoutExecutionScreen() {
       let exVolume = 0
       let exValidSets = 0
       for (const set of ex.sets) {
-        if (set.isChecked && set.setType === 'WORKING') {
-          exVolume += (set.repsCompleted ?? 0) * (set.weightKg ?? 0)
+        if (countsTowardVolume(set)) {
+          exVolume += setVolume(set) ?? 0
           exValidSets++
         }
       }
@@ -1105,15 +1149,17 @@ export function WorkoutExecutionScreen() {
 
         <View style={s.barDivider} />
 
-        <TouchableOpacity onPress={onFinalizarPress} activeOpacity={0.85} style={s.barFinishBtn}>
+        <TouchableOpacity onPress={onFinalizarPress} disabled={finishing} activeOpacity={0.85} style={[s.barFinishBtn, finishing && { opacity: 0.6 }]}>
           <LinearGradient
             colors={['#2979FF', '#1565C0']}
             style={s.barFinishGrad}
             start={{ x: 0, y: 0 }}
             end={{ x: 1, y: 0 }}
           >
-            <Ionicons name="checkmark-done-outline" size={16} color="#fff" />
-            <Text style={s.barFinishText}>Finalizar</Text>
+            {finishing
+              ? <ActivityIndicator size="small" color="#fff" />
+              : <Ionicons name="checkmark-done-outline" size={16} color="#fff" />}
+            <Text style={s.barFinishText}>{isEditingFinished ? 'Concluir' : 'Finalizar'}</Text>
           </LinearGradient>
         </TouchableOpacity>
       </View>
@@ -1171,14 +1217,29 @@ export function WorkoutExecutionScreen() {
         <View style={s.overlay}>
           <Pressable style={StyleSheet.absoluteFill} onPress={() => setCancelModal(false)} />
           <View style={s.modal}>
-            <Text style={s.modalTitle}>Cancelar treino?</Text>
-            <Text style={s.modalBody}>Todo o progresso desta sessão será perdido.</Text>
-            <TouchableOpacity style={s.modalBtnPrimary} onPress={() => setCancelModal(false)}>
-              <Text style={s.modalBtnPrimaryText}>Continuar treinando</Text>
-            </TouchableOpacity>
-            <TouchableOpacity style={s.modalBtnDanger} onPress={handleCancel}>
-              <Text style={s.modalBtnDangerText}>Cancelar treino</Text>
-            </TouchableOpacity>
+            {isEditingFinished ? (
+              <>
+                <Text style={s.modalTitle}>Concluir edição?</Text>
+                <Text style={s.modalBody}>Este treino já foi finalizado e está salvo no seu histórico. As alterações feitas nas séries já foram salvas.</Text>
+                <TouchableOpacity style={s.modalBtnPrimary} onPress={() => setCancelModal(false)}>
+                  <Text style={s.modalBtnPrimaryText}>Continuar editando</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={[s.modalBtnPrimary, { backgroundColor: '#2A2A35' }]} onPress={() => handleFinish(false)}>
+                  <Text style={[s.modalBtnPrimaryText, { color: '#8A8A9A' }]}>Concluir edição</Text>
+                </TouchableOpacity>
+              </>
+            ) : (
+              <>
+                <Text style={s.modalTitle}>Cancelar treino?</Text>
+                <Text style={s.modalBody}>Todo o progresso desta sessão será perdido.</Text>
+                <TouchableOpacity style={s.modalBtnPrimary} onPress={() => setCancelModal(false)}>
+                  <Text style={s.modalBtnPrimaryText}>Continuar treinando</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={[s.modalBtnDanger, finishing && { opacity: 0.6 }]} disabled={finishing} onPress={handleCancel}>
+                  <Text style={s.modalBtnDangerText}>Cancelar treino</Text>
+                </TouchableOpacity>
+              </>
+            )}
           </View>
         </View>
       </Modal>

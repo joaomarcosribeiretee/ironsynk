@@ -26,6 +26,25 @@ type SessionActions = {
 }
 
 let _timerInterval: ReturnType<typeof setInterval> | null = null
+// Wall-clock bookkeeping for the elapsed timer. The display is always derived
+// from timestamps instead of counting ticks: JS intervals are suspended while the
+// app is in the background / phone locked, so a tick counter fell behind the real
+// workout time (and behind the durationMin the API computes on finish).
+let _pausedAt: number | null = null
+let _pausedTotalMs = 0
+
+function computeElapsed(startedAt: Date | null): number {
+  if (!startedAt) return 0
+  const now = _pausedAt ?? Date.now()
+  return Math.max(0, Math.floor((now - startedAt.getTime() - _pausedTotalMs) / 1000))
+}
+
+function startTicking(set: (fn: (s: SessionState) => Partial<SessionState>) => void) {
+  if (_timerInterval) clearInterval(_timerInterval)
+  _timerInterval = setInterval(() => {
+    set(s => ({ elapsedSeconds: computeElapsed(s.startedAt) }))
+  }, 1000)
+}
 
 export const useSessionStore = create<SessionState & SessionActions>((set, get) => ({
   sessionId: null,
@@ -37,8 +56,9 @@ export const useSessionStore = create<SessionState & SessionActions>((set, get) 
 
   setSession: (session) => {
     const startedAt = new Date(session.startedAt)
-    const elapsed = Math.floor((Date.now() - startedAt.getTime()) / 1000)
-    set({ session, sessionId: session.id, isActive: true, startedAt, elapsedSeconds: Math.max(0, elapsed) })
+    // New session id → fresh pause bookkeeping. Same session (refresh) keeps it.
+    if (get().sessionId !== session.id) { _pausedAt = null; _pausedTotalMs = 0 }
+    set({ session, sessionId: session.id, isActive: true, startedAt, elapsedSeconds: computeElapsed(startedAt) })
   },
 
   updateSet: (execExId, setId, updates) => {
@@ -109,24 +129,22 @@ export const useSessionStore = create<SessionState & SessionActions>((set, get) 
   },
 
   startTimer: () => {
-    if (_timerInterval) clearInterval(_timerInterval)
-    set({ isPaused: false })
-    _timerInterval = setInterval(() => {
-      set(s => ({ elapsedSeconds: s.elapsedSeconds + 1 }))
-    }, 1000)
+    // Re-entering the screen while paused keeps the session paused.
+    if (get().isPaused) { set(s => ({ elapsedSeconds: computeElapsed(s.startedAt) })); return }
+    set(s => ({ elapsedSeconds: computeElapsed(s.startedAt) }))
+    startTicking(set)
   },
 
   pauseTimer: () => {
     if (_timerInterval) { clearInterval(_timerInterval); _timerInterval = null }
-    set({ isPaused: true })
+    if (_pausedAt === null) _pausedAt = Date.now()
+    set(s => ({ isPaused: true, elapsedSeconds: computeElapsed(s.startedAt) }))
   },
 
   resumeTimer: () => {
-    if (_timerInterval) clearInterval(_timerInterval)
-    set({ isPaused: false })
-    _timerInterval = setInterval(() => {
-      set(s => ({ elapsedSeconds: s.elapsedSeconds + 1 }))
-    }, 1000)
+    if (_pausedAt !== null) { _pausedTotalMs += Date.now() - _pausedAt; _pausedAt = null }
+    set(s => ({ isPaused: false, elapsedSeconds: computeElapsed(s.startedAt) }))
+    startTicking(set)
   },
 
   stopTimer: () => {
@@ -135,6 +153,8 @@ export const useSessionStore = create<SessionState & SessionActions>((set, get) 
 
   clearSession: () => {
     if (_timerInterval) { clearInterval(_timerInterval); _timerInterval = null }
+    _pausedAt = null
+    _pausedTotalMs = 0
     set({ sessionId: null, session: null, isActive: false, isPaused: false, startedAt: null, elapsedSeconds: 0 })
   },
 }))

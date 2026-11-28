@@ -105,6 +105,21 @@ async function ownerCheck(sessionId: string, userId: string) {
   return { ok: true as const }
 }
 
+// Child-resource guards. The session owner check alone is not enough: without
+// these, a user could pass their own session id with someone else's set or
+// exercise id and edit/delete it. Anything not belonging to the session is 404.
+async function setBelongsToSession(setId: string, sessionId: string): Promise<boolean> {
+  const set = await prisma.setLog.findUnique({ where: { id: setId }, select: { trainingLogId: true } })
+  return set?.trainingLogId === sessionId
+}
+
+async function execExBelongsToSession(execExId: string, sessionId: string): Promise<boolean> {
+  const ee = await prisma.executionExercise.findUnique({ where: { id: execExId }, select: { trainingLogId: true } })
+  return ee?.trainingLogId === sessionId
+}
+
+const NOT_IN_SESSION = { error: { code: 'NOT_FOUND', message: 'Not found in this session' } } as const
+
 // ─── Routes ───────────────────────────────────────────────────────────────────
 
 export async function sessionRoutes(fastify: FastifyInstance): Promise<void> {
@@ -300,6 +315,7 @@ export async function sessionRoutes(fastify: FastifyInstance): Promise<void> {
 
     const check = await ownerCheck(id, request.authUser.id)
     if (!check.ok) return reply.status(check.status).send({ error: { code: check.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN' } })
+    if (!(await setBelongsToSession(setId, id))) return reply.status(404).send(NOT_IN_SESSION)
 
     const updated = await prisma.setLog.update({
       where: { id: setId },
@@ -410,6 +426,7 @@ export async function sessionRoutes(fastify: FastifyInstance): Promise<void> {
 
     const check = await ownerCheck(id, request.authUser.id)
     if (!check.ok) return reply.status(check.status).send({ error: { code: check.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN' } })
+    if (!(await execExBelongsToSession(execExId, id))) return reply.status(404).send(NOT_IN_SESSION)
 
     await prisma.$transaction([
       prisma.setLog.deleteMany({ where: { executionExerciseId: execExId } }),
@@ -427,7 +444,7 @@ export async function sessionRoutes(fastify: FastifyInstance): Promise<void> {
     if (!check.ok) return reply.status(check.status).send({ error: { code: check.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN' } })
 
     const execEx = await prisma.executionExercise.findUnique({ where: { id: execExId } })
-    if (!execEx) return reply.status(404).send({ error: { code: 'NOT_FOUND' } })
+    if (!execEx || execEx.trainingLogId !== id) return reply.status(404).send(NOT_IN_SESSION)
 
     const agg = await prisma.setLog.aggregate({ where: { executionExerciseId: execExId }, _max: { order: true }, _count: true })
     const newOrder = (agg._max.order ?? -1) + 1
@@ -453,6 +470,7 @@ export async function sessionRoutes(fastify: FastifyInstance): Promise<void> {
 
     const check = await ownerCheck(id, request.authUser.id)
     if (!check.ok) return reply.status(check.status).send({ error: { code: check.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN' } })
+    if (!(await setBelongsToSession(setId, id))) return reply.status(404).send(NOT_IN_SESSION)
 
     await prisma.setLog.delete({ where: { id: setId } })
     return reply.send({ data: { success: true } })
@@ -465,6 +483,7 @@ export async function sessionRoutes(fastify: FastifyInstance): Promise<void> {
 
     const check = await ownerCheck(id, request.authUser.id)
     if (!check.ok) return reply.status(check.status).send({ error: { code: check.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN' } })
+    if (!(await execExBelongsToSession(execExId, id))) return reply.status(404).send(NOT_IN_SESSION)
 
     await prisma.executionExercise.update({ where: { id: execExId }, data: { exerciseNotes: notes || null } })
     return reply.send({ data: { success: true } })
@@ -489,7 +508,13 @@ export async function sessionRoutes(fastify: FastifyInstance): Promise<void> {
     if (!session) return reply.status(404).send({ error: { code: 'NOT_FOUND' } })
 
     const now = new Date()
-    const durationMin = Math.round((now.getTime() - session.startedAt.getTime()) / 60000)
+    // Re-finishing a session (athlete went "back to workout" from the post screen
+    // to fix a set) must not stretch the workout: keep the original finish time
+    // and duration; only totals and PRs are recomputed from the edited sets.
+    const finishedAt = session.finishedAt ?? now
+    const durationMin = session.finishedAt && session.durationMin != null
+      ? session.durationMin
+      : Math.round((now.getTime() - session.startedAt.getTime()) / 60000)
     const { totalVolume, totalSets, totalValidSets } = computeSessionTotals(
       session.executionExercises.flatMap((ee) => ee.setLogs),
     )
@@ -547,15 +572,15 @@ export async function sessionRoutes(fastify: FastifyInstance): Promise<void> {
       if (best.e1rm > history.best1RM) {
         await prisma.personalRecord.upsert({
           where: { userId_exerciseId: { userId: request.authUser.id, exerciseId: exId } },
-          create: { userId: request.authUser.id, exerciseId: exId, weightKg: best.weightKg, reps: best.reps, estimated1RM: best.e1rm },
-          update: { weightKg: best.weightKg, reps: best.reps, estimated1RM: best.e1rm, achievedAt: now },
+          create: { userId: request.authUser.id, exerciseId: exId, weightKg: best.weightKg, reps: best.reps, estimated1RM: best.e1rm, achievedAt: finishedAt },
+          update: { weightKg: best.weightKg, reps: best.reps, estimated1RM: best.e1rm, achievedAt: finishedAt },
         })
       }
     }
 
     const updated = await prisma.trainingLog.update({
       where: { id },
-      data: { finishedAt: now, durationMin, totalVolume, totalSets, totalValidSets },
+      data: { finishedAt, durationMin, totalVolume, totalSets, totalValidSets, hasChanges: false },
       include: {
         executionExercises: {
           orderBy: { order: 'asc' },
@@ -565,7 +590,15 @@ export async function sessionRoutes(fastify: FastifyInstance): Promise<void> {
     })
 
     if (applyChanges && session.workoutId) {
-      await syncWorkoutFromSession(session.workoutId, id)
+      // Only the workout owner may rewrite the plan. An athlete running a program
+      // prescribed by their trainer keeps the session but never mutates the plan.
+      const workout = await prisma.workout.findUnique({
+        where: { id: session.workoutId },
+        select: { program: { select: { createdById: true } } },
+      })
+      if (workout?.program?.createdById === request.authUser.id) {
+        await syncWorkoutFromSession(session.workoutId, id)
+      }
     }
 
     return reply.send({ data: { session: mapSession(updated), hasChanges: session.hasChanges, prs } })
@@ -577,6 +610,13 @@ export async function sessionRoutes(fastify: FastifyInstance): Promise<void> {
 
     const check = await ownerCheck(id, request.authUser.id)
     if (!check.ok) return reply.status(check.status).send({ error: { code: check.status === 404 ? 'NOT_FOUND' : 'FORBIDDEN' } })
+
+    // Cancel is for in-progress sessions only. A finished session is workout
+    // history (PRs, analytics, maybe a post) and must never be wiped by cancel.
+    const log = await prisma.trainingLog.findUnique({ where: { id }, select: { finishedAt: true } })
+    if (log?.finishedAt) {
+      return reply.status(409).send({ error: { code: 'SESSION_FINISHED', message: 'A finished workout cannot be cancelled' } })
+    }
 
     await prisma.$transaction([
       prisma.setLog.deleteMany({ where: { trainingLogId: id } }),
@@ -601,38 +641,81 @@ async function syncWorkoutFromSession(workoutId: string, sessionId: string): Pro
   })
   if (!session) return
 
+  // Rebuild the plan from the session, but carry over everything the session
+  // does not know about (target reps/weight, rest, notes, RIR/RPE, superset
+  // grouping) for exercises and sets that came from the plan. Previously all of
+  // it was wiped, so "save changes" after adding one exercise erased the plan.
+  const existing = await prisma.trainingExercise.findMany({
+    where: { workoutId },
+    include: { plannedSets: true },
+  })
+  const teById = new Map(existing.map((te) => [te.id, te]))
+  const psById = new Map(existing.flatMap((te) => te.plannedSets.map((ps) => [ps.id, ps] as const)))
+
   await prisma.$transaction(async (tx) => {
-    const existing = await tx.trainingExercise.findMany({ where: { workoutId }, select: { id: true } })
-    for (const te of existing) {
-      await tx.plannedSet.deleteMany({ where: { trainingExId: te.id } })
-    }
+    // PlannedSets cascade; SetLog.trainingExerciseId is SET NULL so history stays.
     await tx.trainingExercise.deleteMany({ where: { workoutId } })
 
-    let order = 0
+    let order = 1
     for (const ee of session.executionExercises) {
+      const prev = ee.trainingExId ? teById.get(ee.trainingExId) : undefined
+      const sets = ee.setLogs
       const te = await tx.trainingExercise.create({
         data: {
           workoutId,
           exerciseId: ee.exerciseId,
           order: order++,
-          targetSets: ee.setLogs.filter(s => s.setType === 'WORKING').length || ee.setLogs.length,
-          targetReps: '',
+          targetSets: sets.filter((s) => s.setType === 'WORKING').length || sets.length || 1,
+          targetReps: prev?.targetReps ?? '',
+          targetRIR: prev?.targetRIR ?? null,
+          targetRPE: prev?.targetRPE ?? null,
+          restSeconds: prev?.restSeconds ?? null,
+          notes: prev?.notes ?? null,
+          technique: prev?.technique ?? 'NONE',
+          techniqueConfig: (prev?.techniqueConfig ?? undefined) as Prisma.InputJsonValue | undefined,
+          supersetGroupId: prev?.supersetGroupId ?? null,
         },
       })
       let psOrder = 0
-      for (const s of ee.setLogs) {
-        await tx.plannedSet.create({
+      for (const s of sets) {
+        const prevSet = s.plannedSetId ? psById.get(s.plannedSetId) : undefined
+        // Same technique as planned → keep the planned config (execution data
+        // like execDrops must not leak into the plan). Changed → session config.
+        const sameTechnique = prevSet && prevSet.technique === s.technique
+        const techniqueConfig = sameTechnique ? prevSet.techniqueConfig : s.techniqueConfig
+        const ps = await tx.plannedSet.create({
           data: {
             trainingExId: te.id,
             order: psOrder++,
             setType: s.setType,
             technique: s.technique,
-            techniqueConfig: s.techniqueConfig ?? undefined,
+            techniqueConfig: (techniqueConfig ?? undefined) as Prisma.InputJsonValue | undefined,
+            targetReps: prevSet?.targetReps ?? null,
+            targetWeight: prevSet?.targetWeight ?? null,
+            restSeconds: prevSet?.restSeconds ?? null,
           },
         })
+        // Re-point this session at the rebuilt plan so a later re-finish (or
+        // history lookups) still match the plan rows.
+        await tx.setLog.update({ where: { id: s.id }, data: { plannedSetId: ps.id, trainingExerciseId: te.id } })
       }
+      await tx.executionExercise.update({ where: { id: ee.id }, data: { trainingExId: te.id } })
     }
-  })
+
+    // A superset needs 2+ members; dissolve groups left with a single exercise.
+    const groups = await tx.trainingExercise.groupBy({
+      by: ['supersetGroupId'],
+      where: { workoutId, supersetGroupId: { not: null } },
+      _count: { _all: true },
+    })
+    const orphanGroups = groups.filter((g) => g._count._all < 2).map((g) => g.supersetGroupId!)
+    if (orphanGroups.length > 0) {
+      await tx.trainingExercise.updateMany({
+        where: { workoutId, supersetGroupId: { in: orphanGroups } },
+        data: { supersetGroupId: null, technique: 'NONE' },
+      })
+    }
+  }, { timeout: 15000 })
 }
 
 // ─── Progressive overload references ──────────────────────────────────────────

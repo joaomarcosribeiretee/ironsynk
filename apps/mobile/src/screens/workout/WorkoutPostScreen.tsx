@@ -141,7 +141,7 @@ function ExpandableExerciseList({ exercises }: { exercises: ExecutionExerciseRec
 export function WorkoutPostScreen() {
   const navigation = useNavigation<NavProp>()
   const route = useRoute<RouteProps>()
-  const { sessionId, workoutName, durationMin, exercises } = route.params
+  const { sessionId, workoutName, durationMin, exercises, totalValidSets, totalVolume } = route.params
 
   const qc = useQueryClient()
   const [description, setDescription] = useState('')
@@ -152,20 +152,18 @@ export function WorkoutPostScreen() {
   // Stable per-screen folder id so all media for this draft share a storage path.
   const postDraftId = useRef(makeId()).current
 
-  // Stats from executed SetLogs only: completed (checked) WORKING sets.
-  // Warmup/feeder are excluded from volume per product rules; planned-but-not-done
-  // sets are ignored. Works for both program and free workouts.
-  let completedSets = 0
-  let completedVolume = 0
-  for (const e of exercises) {
-    for (const s of e.sets) {
-      if (s.isChecked && s.setType === 'WORKING') {
-        completedSets += 1
-        completedVolume += (s.weightKg ?? 0) * (s.repsCompleted ?? 0)
-      }
-    }
-  }
-  const muscles = [...new Set(exercises.map(e => e.exercise.muscleGroup))].slice(0, 6)
+  // Totals come from the API's finish response (single source of truth: checked
+  // WORKING sets, warmup/feeder excluded, drop sets summed per drop). Recomputing
+  // here as max load × reps disagreed with history and analytics.
+  const completedSets = totalValidSets
+  const completedVolume = totalVolume
+  // Only muscles actually trained (≥1 completed working set), not every
+  // exercise that was on the plan.
+  const muscles = [...new Set(
+    exercises
+      .filter(e => e.sets.some(s => s.isChecked && s.setType === 'WORKING'))
+      .map(e => e.exercise.muscleGroup),
+  )].slice(0, 6)
 
   // Publish button opacity transition (200ms) while submitting.
   const btnOpacity = useSharedValue(1)
@@ -379,9 +377,20 @@ export function WorkoutPostScreen() {
           <Pressable style={StyleSheet.absoluteFill} onPress={() => setDiscardModal(false)} />
           <View style={ps.modal}>
             <Text style={ps.modalTitle}>Sair da publicação?</Text>
-            <Text style={ps.modalBody}>O treino já está salvo. Você pode publicar a qualquer momento.</Text>
+            <Text style={ps.modalBody}>O treino já está salvo no seu histórico. Se sair agora, ele não será publicado no feed.</Text>
             <TouchableOpacity style={ps.modalBtnPrimary} onPress={() => setDiscardModal(false)}>
               <Text style={ps.modalBtnPrimaryText}>Continuar editando</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[ps.modalBtnPrimary, { backgroundColor: '#2A2A35' }]}
+              onPress={() => {
+                setDiscardModal(false)
+                // There was no way out besides publishing or reopening the
+                // workout. Leave to the Training tab with a clean stack.
+                navigation.reset({ index: 0, routes: [{ name: 'AthleteTabs', params: { screen: 'Workout' } }] })
+              }}
+            >
+              <Text style={[ps.modalBtnPrimaryText, { color: '#8A8A9A' }]}>Sair sem publicar</Text>
             </TouchableOpacity>
             <TouchableOpacity
               style={[ps.modalBtnPrimary, { backgroundColor: '#2A2A35' }]}
